@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bass Coach — Mastra AI Musician</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Bass Coach</h1>
+        <p class="subtitle">
+          Drop in a short bass clip (or record one). I'll transcribe it, write tab, and
+          coach you on it.
+        </p>
+      </header>
+
+      <section class="drill-mode">
+        <div class="drill-header">
+          <h2>Drill Mode</h2>
+          <button id="prescribe-drill" type="button" class="primary-button">
+            Prescribe me a drill
+          </button>
+        </div>
+        <div id="drill-state-idle" class="drill-state-empty">
+          Hit prescribe and Fletcher will hand you something to play to a metronome. He'll score the result.
+        </div>
+        <div id="drill-state-loading" class="drill-state-loading" hidden>
+          Fletcher is choosing your drill…
+        </div>
+        <div id="drill-card" class="drill-card" hidden>
+          <div class="drill-meta">
+            <div class="drill-title-row">
+              <span id="drill-title" class="drill-title"></span>
+              <span id="drill-key" class="drill-pill"></span>
+              <span id="drill-bpm" class="drill-pill"></span>
+            </div>
+            <div id="drill-focus" class="drill-focus" hidden></div>
+          </div>
+          <pre id="drill-tab" class="drill-tab"></pre>
+          <div id="drill-intro" class="drill-intro"></div>
+          <div class="drill-actions">
+            <button id="drill-begin" type="button" class="primary-button">
+              Begin
+            </button>
+            <button id="drill-cancel" type="button" class="ghost-button" hidden>
+              Stop
+            </button>
+            <span id="drill-beat-indicator" class="drill-beat-indicator" hidden></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="input">
+        <h2>Free-form: upload or record a riff</h2>
+        <div class="input-row">
+          <label class="file-button">
+            <input id="file" type="file" accept="audio/*,video/*,.mov,.m4a" />
+            <span>Upload audio or video</span>
+          </label>
+          <button id="record" type="button" class="record-button">Record from mic</button>
+        </div>
+        <div id="status" class="status" hidden></div>
+        <div id="progress" class="progress" hidden>
+          <div class="bar"><div id="bar-fill"></div></div>
+          <div id="progress-label"></div>
+        </div>
+      </section>
+
+      <section id="transcription" class="transcription" hidden>
+        <h2>Transcription</h2>
+        <div id="notes-summary"></div>
+        <div class="transcription-actions">
+          <button id="play-transcription" type="button" class="ghost-button">
+            Play back transcription
+          </button>
+          <button id="download-midi" type="button" class="ghost-button">
+            Download MIDI
+          </button>
+        </div>
+      </section>
+
+      <section id="conversation" class="conversation"></section>
+
+      <section class="chat">
+        <form id="chat-form">
+          <input
+            id="chat-input"
+            type="text"
+            placeholder="Ask the coach a follow-up question..."
+            autocomplete="off"
+          />
+          <button type="submit">Send</button>
+        </form>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
