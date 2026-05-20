@@ -1,6 +1,7 @@
 import type { NoteEventTime } from "@spotify/basic-pitch";
 import { transcribeAudio, notesToSerializable, type ProgressCallback } from "./transcribe";
-import { sendToCoach, type ChatMessage } from "./coach-client";
+import type { ChatMessage } from "./coach-client";
+import { streamFromCoach, findToolResult, type StreamHandlers } from "./stream-client";
 import { createMetronome, type ClickEvent } from "./metronome";
 
 export type DrillNote = {
@@ -21,41 +22,30 @@ export type Drill = {
 
 const COUNT_IN_BEATS = 4;
 
-export function parseDrillFromResponse(text: string): { drill: Drill | null; intro: string } {
-  const fenceRegex = /```drill-json\s*\n([\s\S]*?)```/i;
-  const match = fenceRegex.exec(text);
-  if (!match) return { drill: null, intro: text.trim() };
-
-  const jsonStr = match[1].trim();
-  let drill: Drill;
-  try {
-    drill = JSON.parse(jsonStr) as Drill;
-  } catch (err) {
-    console.error("Failed to parse drill JSON:", err);
-    return { drill: null, intro: text };
-  }
-  const before = text.slice(0, match.index);
-  const after = text.slice(match.index + match[0].length);
-  return { drill, intro: `${before}${after}`.trim() };
+function stripDrillJsonBlock(text: string): string {
+  return text.replace(/```drill-json\s*\n[\s\S]*?```/gi, "").trim();
 }
 
 export async function requestDrillPrescription(
   history: ChatMessage[],
+  streamHandlers: StreamHandlers = {},
 ): Promise<{ drill: Drill; intro: string; raw: string }> {
   history.push({
     role: "user",
     content:
       "Prescribe a drill for me to practice. Pick the parameters yourself based on what's appropriate — if you have memory of past sessions, factor that in.",
   });
-  const reply = await sendToCoach(history);
-  history.push({ role: "assistant", content: reply });
-  const { drill, intro } = parseDrillFromResponse(reply);
+  const outcome = await streamFromCoach(history, streamHandlers);
+  history.push({ role: "assistant", content: outcome.finalText });
+
+  const drill = findToolResult(outcome.toolResults, "prescribeDrill") as Drill | null;
   if (!drill) {
     throw new Error(
-      "The coach didn't return a parseable drill — try again or check the agent prompt.",
+      "The coach didn't call prescribe-drill — try again or check the agent prompt.",
     );
   }
-  return { drill, intro, raw: reply };
+  const intro = stripDrillJsonBlock(outcome.finalText);
+  return { drill, intro, raw: outcome.finalText };
 }
 
 export type DrillSession = {
@@ -164,6 +154,7 @@ export async function submitPerformanceForCritique(
   drill: Drill,
   userNotes: NoteEventTime[],
   history: ChatMessage[],
+  streamHandlers: StreamHandlers = {},
 ): Promise<string> {
   const userSerialized = notesToSerializable(userNotes);
   const targetSerialized = drill.notes.map((n) => ({
@@ -179,7 +170,7 @@ export async function submitPerformanceForCritique(
     `My played notes:\n\`\`\`json\n${JSON.stringify(userSerialized)}\n\`\`\``;
 
   history.push({ role: "user", content: prompt });
-  const reply = await sendToCoach(history);
-  history.push({ role: "assistant", content: reply });
-  return reply;
+  const outcome = await streamFromCoach(history, streamHandlers);
+  history.push({ role: "assistant", content: outcome.finalText });
+  return outcome.finalText;
 }

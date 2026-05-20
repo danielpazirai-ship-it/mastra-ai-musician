@@ -1,7 +1,14 @@
-import { transcribeAudio, notesToSerializable, MAX_ANALYSIS_SECONDS } from "./transcribe";
-import type { ProgressCallback } from "./transcribe";
-import { sendToCoach } from "./coach-client";
+import {
+  runBasicPitch,
+  extractNotesFromRaw,
+  computeStats,
+  notesToSerializable,
+  DEFAULT_TRANSCRIPTION_PARAMS,
+  MAX_ANALYSIS_SECONDS,
+} from "./transcribe";
+import type { ProgressCallback, TranscriptionParams } from "./transcribe";
 import type { ChatMessage } from "./coach-client";
+import { streamFromCoach, type StreamHandlers } from "./stream-client";
 import { downloadAsMidi, playNotes, stopPlayback, isPlaying } from "./playback";
 import type { NoteEventTime } from "@spotify/basic-pitch";
 import {
@@ -11,6 +18,9 @@ import {
   type Drill,
 } from "./drill";
 import { renderTab } from "./tab-renderer";
+import { requestTranscriptionTuning } from "./transcription-tuner";
+import { verifyTranscriptionWithGemini } from "./audio-verifier";
+import { initTracePanel, appendToolCall, markToolResult } from "./trace-panel";
 
 const fileInput = document.getElementById("file") as HTMLInputElement;
 const recordButton = document.getElementById("record") as HTMLButtonElement;
@@ -39,6 +49,10 @@ const drillIntroEl = document.getElementById("drill-intro") as HTMLDivElement;
 const drillBeginButton = document.getElementById("drill-begin") as HTMLButtonElement;
 const drillCancelButton = document.getElementById("drill-cancel") as HTMLButtonElement;
 const drillBeatIndicator = document.getElementById("drill-beat-indicator") as HTMLSpanElement;
+
+const traceSection = document.getElementById("trace") as HTMLElement;
+const traceList = document.getElementById("trace-list") as HTMLElement;
+initTracePanel(traceSection, traceList);
 
 const history: ChatMessage[] = [];
 let lastNotes: NoteEventTime[] = [];
@@ -97,6 +111,22 @@ function renderInline(text: string, escape: (s: string) => string): string {
   return out;
 }
 
+function makeStreamHandlers(bubble: HTMLElement | null): StreamHandlers {
+  let accumulated = "";
+  return {
+    onTextDelta: (text) => {
+      accumulated += text;
+      if (bubble) {
+        bubble.classList.remove("thinking");
+        bubble.innerHTML = renderMarkdown(accumulated);
+        bubble.scrollIntoView({ behavior: "smooth", block: "end" });
+      }
+    },
+    onToolCall: (e) => appendToolCall(e.toolCallId, e.toolName, e.args),
+    onToolResult: (e) => markToolResult(e.toolCallId, e.toolName, e.result),
+  };
+}
+
 function appendBubble(role: "user" | "assistant", content: string, options?: { thinking?: boolean }) {
   const div = document.createElement("div");
   div.className = `bubble ${role}${options?.thinking ? " thinking" : ""}`;
@@ -131,21 +161,81 @@ async function handleAudio(file: File | Blob) {
     hideProgress();
     transcriptionSection.hidden = true;
 
-    const result = await transcribeAudio(file, updateProgress);
-    const serialized = notesToSerializable(result.notes);
+    const raw = await runBasicPitch(file, updateProgress);
+    let params: TranscriptionParams = DEFAULT_TRANSCRIPTION_PARAMS;
+    updateProgress("Extracting note events", 92);
+    let notes = extractNotesFromRaw(raw, params);
+    let resultMeta = {
+      wasTrimmed: raw.wasTrimmed,
+      originalDurationSeconds: raw.originalDurationSeconds,
+      analyzedDurationSeconds: raw.analyzedDurationSeconds,
+    };
 
-    lastNotes = result.notes;
-    notesSummary.innerHTML = summarizeNotes(serialized, result);
+    let serialized = notesToSerializable(notes);
+    lastNotes = notes;
+    notesSummary.innerHTML = summarizeNotes(serialized, resultMeta);
     transcriptionSection.hidden = false;
-    const hasNotes = result.notes.length > 0;
+    const hasNotes = notes.length > 0;
     playButton.disabled = !hasNotes;
     downloadMidiButton.disabled = !hasNotes;
     hideProgress();
 
-    if (serialized.length === 0) {
+    if (notes.length === 0) {
       setStatus("No notes were detected. Try a louder or cleaner recording.", "error");
       return;
     }
+
+    // Two-pass AI review of the transcription.
+    //   Pass 1: stats-only review (Anthropic) — cheap; can re-tune BP thresholds.
+    //   Pass 2: audio-aware review (Gemini) — actually listens to the recording; fixes octave errors etc.
+    let statsNote = "";
+    try {
+      setStatus("Fletcher is reviewing transcription quality…");
+      const stats = computeStats(notes, resultMeta.analyzedDurationSeconds);
+      const review = await requestTranscriptionTuning(stats, params);
+      if (review.tuning) {
+        params = review.tuning.params;
+        notes = extractNotesFromRaw(raw, params);
+        serialized = notesToSerializable(notes);
+        lastNotes = notes;
+        const before = stats.noteCount;
+        const after = notes.length;
+        statsNote = `<br><span style="color:var(--accent)">Stats review (Fletcher): re-tuned — ${review.tuning.reasoning} (${before} → ${after} notes)</span>`;
+      } else {
+        const oneLiner = review.rawReply.trim().split("\n")[0].slice(0, 140);
+        statsNote = `<br><span style="color:var(--muted)">Stats review (Fletcher): kept defaults. <em>${oneLiner}</em></span>`;
+      }
+    } catch (err) {
+      console.warn("Stats review failed (continuing):", err);
+      statsNote = `<br><span style="color:var(--muted)">Stats review failed.</span>`;
+    }
+
+    let audioNote = "";
+    try {
+      setStatus("Gemini is listening to the audio…");
+      const verification = await verifyTranscriptionWithGemini(
+        raw.audioData,
+        raw.sampleRate,
+        notes,
+        resultMeta.analyzedDurationSeconds,
+      );
+      const { counts } = verification;
+      const changedAny = counts.dropped + counts.octaveDown + counts.octaveUp > 0;
+      if (changedAny) {
+        notes = verification.correctedNotes;
+        serialized = notesToSerializable(notes);
+        lastNotes = notes;
+        audioNote = `<br><span style="color:var(--accent)">Audio review (Gemini): ${verification.summary} — kept ${counts.kept}, dropped ${counts.dropped}, octave-down ${counts.octaveDown}, octave-up ${counts.octaveUp}${counts.missedEstimate ? `, ~${counts.missedEstimate} missed by BP` : ""}.</span>`;
+      } else {
+        audioNote = `<br><span style="color:var(--muted)">Audio review (Gemini): no corrections needed. <em>${verification.summary}</em></span>`;
+      }
+    } catch (err) {
+      console.warn("Gemini audio review failed:", err);
+      audioNote = `<br><span style="color:var(--muted)">Audio review (Gemini) failed — using transcription as-is.</span>`;
+    }
+
+    notesSummary.innerHTML = summarizeNotes(serialized, resultMeta) + statsNote + audioNote;
+    clearStatus();
 
     appendBubble("user", `(uploaded a ${serialized.length}-note bass clip)`);
 
@@ -158,10 +248,8 @@ async function handleAudio(file: File | Blob) {
     history.push({ role: "user", content: prompt });
 
     try {
-      const reply = await sendToCoach(history);
-      history.push({ role: "assistant", content: reply });
-      thinking.classList.remove("thinking");
-      thinking.innerHTML = renderMarkdown(reply);
+      const outcome = await streamFromCoach(history, makeStreamHandlers(thinking));
+      history.push({ role: "assistant", content: outcome.finalText });
     } catch (err) {
       thinking.remove();
       throw err;
@@ -275,15 +363,16 @@ prescribeButton.addEventListener("click", async () => {
   drillCard.hidden = true;
   drillIdle.hidden = true;
   drillLoading.hidden = false;
+  appendBubble("user", "(asked Fletcher for a drill)");
+  const bubble = appendBubble("assistant", "Fletcher is choosing…", { thinking: true });
   try {
-    const { drill, intro } = await requestDrillPrescription(history);
-    appendBubble("user", "(asked Fletcher for a drill)");
-    if (intro.trim()) {
-      const bubble = appendBubble("assistant", intro);
-      bubble.dataset.kind = "drill-intro";
-    }
+    const { drill, intro } = await requestDrillPrescription(
+      history,
+      makeStreamHandlers(bubble),
+    );
     showDrillCard(drill, intro);
   } catch (err) {
+    bubble.remove();
     drillLoading.hidden = true;
     drillIdle.hidden = false;
     setStatus((err as Error).message ?? "Could not get a drill.", "error");
@@ -333,9 +422,7 @@ drillBeginButton.addEventListener("click", async () => {
 
     const thinking = appendBubble("assistant", "Fletcher is scoring…", { thinking: true });
     try {
-      const reply = await submitPerformanceForCritique(drill, userNotes, history);
-      thinking.classList.remove("thinking");
-      thinking.innerHTML = renderMarkdown(reply);
+      await submitPerformanceForCritique(drill, userNotes, history, makeStreamHandlers(thinking));
       clearStatus();
     } catch (err) {
       thinking.remove();
@@ -365,10 +452,8 @@ chatForm.addEventListener("submit", async (e) => {
   history.push({ role: "user", content: text });
   const thinking = appendBubble("assistant", "…", { thinking: true });
   try {
-    const reply = await sendToCoach(history);
-    history.push({ role: "assistant", content: reply });
-    thinking.classList.remove("thinking");
-    thinking.innerHTML = renderMarkdown(reply);
+    const outcome = await streamFromCoach(history, makeStreamHandlers(thinking));
+    history.push({ role: "assistant", content: outcome.finalText });
   } catch (err) {
     thinking.remove();
     setStatus((err as Error).message ?? "Something went wrong.", "error");

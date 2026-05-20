@@ -14,13 +14,16 @@ type GenerateResponse = {
   error?: string;
 };
 
-export async function sendToCoach(messages: ChatMessage[]): Promise<string> {
+export async function sendToCoach(
+  messages: ChatMessage[],
+  threadOverride?: string,
+): Promise<string> {
   const res = await fetch(ENDPOINT, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       messages,
-      memory: { thread: THREAD_ID, resource: RESOURCE_ID },
+      memory: { thread: threadOverride ?? THREAD_ID, resource: RESOURCE_ID },
     }),
   });
 

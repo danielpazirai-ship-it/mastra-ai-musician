@@ -12,11 +12,52 @@ export const MAX_ANALYSIS_SECONDS = 20;
 
 export type ProgressCallback = (stage: string, percent: number) => void;
 
-export type TranscriptionResult = {
-  notes: NoteEventTime[];
+export type TranscriptionParams = {
+  onsetThresh: number;
+  frameThresh: number;
+  minNoteLen: number;
+  minFreq: number;
+  maxFreq: number;
+  amplitudeFloor: number;
+};
+
+export const DEFAULT_TRANSCRIPTION_PARAMS: TranscriptionParams = {
+  onsetThresh: 0.45,
+  frameThresh: 0.27,
+  minNoteLen: 10,
+  minFreq: 30,
+  maxFreq: 600,
+  amplitudeFloor: 0.1,
+};
+
+export type RawTranscription = {
+  frames: number[][];
+  onsets: number[][];
+  contours: number[][];
+  /** The mono Float32Array fed into Basic Pitch, exactly what was analyzed (post-trim). */
+  audioData: Float32Array;
+  sampleRate: number;
   originalDurationSeconds: number;
   analyzedDurationSeconds: number;
   wasTrimmed: boolean;
+};
+
+export type TranscriptionResult = {
+  notes: NoteEventTime[];
+  raw: RawTranscription;
+  params: TranscriptionParams;
+  originalDurationSeconds: number;
+  analyzedDurationSeconds: number;
+  wasTrimmed: boolean;
+};
+
+export type TranscriptionStats = {
+  noteCount: number;
+  durationSeconds: number;
+  notesPerSecond: number;
+  pitchRange: { minMidi: number; maxMidi: number };
+  amplitudeStats: { min: number; max: number; mean: number; median: number };
+  shortNoteCount: number;
 };
 
 let basicPitchInstance: BasicPitch | null = null;
@@ -174,10 +215,10 @@ function trimToMaxDuration(
   return { data: audioData.slice(0, maxSamples), trimmed: true };
 }
 
-export async function transcribeAudio(
+export async function runBasicPitch(
   file: File | Blob,
   onProgress: ProgressCallback,
-): Promise<TranscriptionResult> {
+): Promise<RawTranscription> {
   const audioBuffer = await decodeToMonoBuffer(file, onProgress);
   const fullMono = downmixToMono(audioBuffer);
   const originalDurationSeconds = fullMono.length / TARGET_SAMPLE_RATE;
@@ -206,40 +247,87 @@ export async function transcribeAudio(
     (percent) => onProgress("Transcribing notes", 20 + Math.round(percent * 70)),
   );
 
-  onProgress("Extracting note events", 92);
-  // Tunable knobs — see README for what each one does:
-  //   onsetThresh  = how confident BP must be before declaring a new note starts (0–1). Higher = fewer false note onsets.
-  //   frameThresh  = how confident BP must be each frame to keep the note going (0–1). Higher = shorter, fewer notes.
-  //   minNoteLen   = minimum length in frames (~11.6ms each). Higher = strips short artifacts.
-  //   minFreq/maxFreq = pitch search range in Hz. Bass = roughly 30–600 Hz. Narrower = fewer false high-pitch detections.
-  //   amplitudeFloor = post-filter; drops notes quieter than this 0–1 value (string buzz, fret noise).
-  const onsetThresh = 0.45;
-  const frameThresh = 0.27;
-  const minNoteLen = 10;
-  const minFreq = 30;
-  const maxFreq = 600;
-  const amplitudeFloor = 0.1;
-
-  const rawNotes = outputToNotesPoly(
+  return {
     frames,
     onsets,
-    onsetThresh,
-    frameThresh,
-    minNoteLen,
-    true,
-    maxFreq,
-    minFreq,
-  );
-  const withPitchBends = addPitchBendsToNoteEvents(contours, rawNotes);
-  const allNotes = noteFramesToTime(withPitchBends);
-  const notes = allNotes.filter((n) => n.amplitude >= amplitudeFloor);
-
-  onProgress("Done", 100);
-  return {
-    notes,
+    contours,
+    audioData,
+    sampleRate: TARGET_SAMPLE_RATE,
     originalDurationSeconds,
     analyzedDurationSeconds,
     wasTrimmed: trimmed,
+  };
+}
+
+export function extractNotesFromRaw(
+  raw: RawTranscription,
+  params: TranscriptionParams,
+): NoteEventTime[] {
+  const rawNotes = outputToNotesPoly(
+    raw.frames,
+    raw.onsets,
+    params.onsetThresh,
+    params.frameThresh,
+    params.minNoteLen,
+    true,
+    params.maxFreq,
+    params.minFreq,
+  );
+  const withPitchBends = addPitchBendsToNoteEvents(raw.contours, rawNotes);
+  const allNotes = noteFramesToTime(withPitchBends);
+  return allNotes.filter((n) => n.amplitude >= params.amplitudeFloor);
+}
+
+export function computeStats(
+  notes: NoteEventTime[],
+  durationSeconds: number,
+): TranscriptionStats {
+  if (notes.length === 0) {
+    return {
+      noteCount: 0,
+      durationSeconds,
+      notesPerSecond: 0,
+      pitchRange: { minMidi: 0, maxMidi: 0 },
+      amplitudeStats: { min: 0, max: 0, mean: 0, median: 0 },
+      shortNoteCount: 0,
+    };
+  }
+  const pitches = notes.map((n) => n.pitchMidi);
+  const amplitudes = notes.map((n) => n.amplitude).sort((a, b) => a - b);
+  const amplitudeMean = amplitudes.reduce((s, v) => s + v, 0) / amplitudes.length;
+  const median = amplitudes[Math.floor(amplitudes.length / 2)];
+  const shortNoteCount = notes.filter((n) => n.durationSeconds < 0.08).length;
+  return {
+    noteCount: notes.length,
+    durationSeconds,
+    notesPerSecond: Number((notes.length / Math.max(durationSeconds, 0.01)).toFixed(2)),
+    pitchRange: { minMidi: Math.min(...pitches), maxMidi: Math.max(...pitches) },
+    amplitudeStats: {
+      min: Number(amplitudes[0].toFixed(3)),
+      max: Number(amplitudes[amplitudes.length - 1].toFixed(3)),
+      mean: Number(amplitudeMean.toFixed(3)),
+      median: Number(median.toFixed(3)),
+    },
+    shortNoteCount,
+  };
+}
+
+export async function transcribeAudio(
+  file: File | Blob,
+  onProgress: ProgressCallback,
+  params: TranscriptionParams = DEFAULT_TRANSCRIPTION_PARAMS,
+): Promise<TranscriptionResult> {
+  const raw = await runBasicPitch(file, onProgress);
+  onProgress("Extracting note events", 92);
+  const notes = extractNotesFromRaw(raw, params);
+  onProgress("Done", 100);
+  return {
+    notes,
+    raw,
+    params,
+    originalDurationSeconds: raw.originalDurationSeconds,
+    analyzedDurationSeconds: raw.analyzedDurationSeconds,
+    wasTrimmed: raw.wasTrimmed,
   };
 }
 
